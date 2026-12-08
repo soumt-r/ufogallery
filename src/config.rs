@@ -12,6 +12,7 @@ pub struct Settings {
     pub scale: f32,
     /// Subfolders to skip: a folder name (any depth) or a path inside `folder`.
     pub ignore: Vec<String>,
+    pub animations: bool,
 }
 
 const TEMPLATE: &str = "\
@@ -28,6 +29,9 @@ ignore = ['Framed']
 
 # Panel size (1 = 1200 x 869 px).
 scale = 1.0
+
+# Slides and fades. false: everything changes at once.
+animations = true
 ";
 
 #[derive(Debug, PartialEq)]
@@ -63,13 +67,14 @@ pub fn read(args: &[String]) -> Settings {
         Some(Value::Str(s)) if !s.is_empty() => vec![s.clone()],
         _ => Vec::new(),
     };
+    let animations = !matches!(v.get("animations"), Some(Value::Bool(false)));
     if let Some(i) = args.iter().position(|a| a == "--folder") {
         if let Some(f) = args.get(i + 1) {
             folder = f.clone();
         }
     }
     let folder = if folder.trim().is_empty() { crate::photos::default_folder() } else { PathBuf::from(expand_env(folder.trim())) };
-    Settings { folder, scale: scale.clamp(0.4, 3.0), ignore }
+    Settings { folder, scale: scale.clamp(0.4, 3.0), ignore, animations }
 }
 
 /// `%USERPROFILE%\Pictures` style variables.
@@ -205,6 +210,7 @@ mod tests {
         assert_eq!(v.get("folder"), Some(&Value::Str(String::new())));
         assert_eq!(v.get("ignore"), Some(&Value::List(vec!["Framed".into()])));
         assert_eq!(v.get("scale"), Some(&Value::Num(1.0)));
+        assert_eq!(v.get("animations"), Some(&Value::Bool(true)));
     }
 
     #[test]

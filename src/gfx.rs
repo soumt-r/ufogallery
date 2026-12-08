@@ -36,6 +36,24 @@ pub fn inset(r: D2D_RECT_F, d: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: r.left + d, top: r.top + d, right: r.right - d, bottom: r.bottom - d }
 }
 
+/// Straight mix of two colors, `t` from 0 (a) to 1 (b).
+pub fn mix(a: u32, b: u32, t: f32, alpha: f32) -> D2D1_COLOR_F {
+    let (x, y) = (rgb(a), rgb(b));
+    let t = t.clamp(0.0, 1.0);
+    D2D1_COLOR_F { r: x.r + (y.r - x.r) * t, g: x.g + (y.g - x.g) * t, b: x.b + (y.b - x.b) * t, a: alpha }
+}
+
+pub fn offset(r: D2D_RECT_F, dx: f32, dy: f32) -> D2D_RECT_F {
+    D2D_RECT_F { left: r.left + dx, top: r.top + dy, right: r.right + dx, bottom: r.bottom + dy }
+}
+
+/// `r` scaled by `k` around its middle.
+pub fn grow(r: D2D_RECT_F, k: f32) -> D2D_RECT_F {
+    let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+    let (hw, hh) = ((r.right - r.left) * k / 2.0, (r.bottom - r.top) * k / 2.0);
+    D2D_RECT_F { left: cx - hw, top: cy - hh, right: cx + hw, bottom: cy + hh }
+}
+
 pub fn scale_matrix(s: f32, dx: f32, dy: f32) -> Matrix3x2 {
     Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: dx, M32: dy }
 }
@@ -128,13 +146,23 @@ impl Painter {
     }
 
     /// The 1px inner hairline every surface has.
-    pub fn hairline(&self, r: D2D_RECT_F, radius: f32) {
-        self.stroke(inset(r, 0.5), radius - 0.5, rgba(0xffffff, HAIRLINE_A), 1.0);
+    pub fn hairline(&self, r: D2D_RECT_F, radius: f32, alpha: f32) {
+        self.stroke(inset(r, 0.5), radius - 0.5, rgba(0xffffff, HAIRLINE_A * alpha), 1.0);
     }
 
     /// Focus / selection ring: 2px, 3px away from the shape.
-    pub fn ring(&self, r: D2D_RECT_F, radius: f32, c: u32) {
-        self.stroke(inset(r, -3.0), radius + 3.0, rgb(c), 2.0);
+    pub fn ring(&self, r: D2D_RECT_F, radius: f32, c: u32, alpha: f32) {
+        if alpha > 0.01 {
+            self.stroke(inset(r, -3.0), radius + 3.0, rgba(c, alpha), 2.0);
+        }
+    }
+
+    pub fn clip(&self, r: D2D_RECT_F) {
+        unsafe { self.rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED) };
+    }
+
+    pub fn unclip(&self) {
+        unsafe { self.rt.PopAxisAlignedClip() };
     }
 
     pub fn text(&self, s: &str, fmt: &IDWriteTextFormat, r: D2D_RECT_F, c: D2D1_COLOR_F, align: Align) {
@@ -171,7 +199,10 @@ impl Painter {
 
     /// Draw `b` into the rounded rect `r`: `cover` fills it (middle cropped),
     /// otherwise it fits inside and only the picture itself is rounded.
-    pub fn photo(&self, b: &ID2D1Bitmap, r: D2D_RECT_F, radius: f32, cover: bool) {
+    pub fn photo(&self, b: &ID2D1Bitmap, r: D2D_RECT_F, radius: f32, cover: bool, opacity: f32) {
+        if opacity <= 0.003 {
+            return;
+        }
         unsafe {
             let s = b.GetSize();
             let (rw, rh) = (r.right - r.left, r.bottom - r.top);
@@ -184,7 +215,7 @@ impl Painter {
                 extendModeY: D2D1_EXTEND_MODE_CLAMP,
                 interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
             };
-            let bt = D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: scale_matrix(k, x, y) };
+            let bt = D2D1_BRUSH_PROPERTIES { opacity: opacity.min(1.0), transform: scale_matrix(k, x, y) };
             if let Ok(brush) = self.rt.CreateBitmapBrush(b, Some(&bp), Some(&bt)) {
                 self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: area, radiusX: radius, radiusY: radius }, &brush);
             }

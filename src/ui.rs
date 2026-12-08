@@ -2,7 +2,8 @@
 //! page buttons on either side. Off-screen, flip-model swap chain + Direct2D,
 //! Present(0), both hands as separate pointers, act on press, and a redraw
 //! only when something changed. Between events the thread sleeps in
-//! MsgWaitForMultipleObjects.
+//! MsgWaitForMultipleObjects; while something moves (a slide, a fade) it
+//! wakes about once per VR frame on a high-resolution timer, then sleeps again.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -23,7 +24,7 @@ use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::decode::{self, Done, Job, Size};
-use crate::gfx::{self, inside, rect, rgb, rgba, Align, Painter};
+use crate::gfx::{self, grow, inside, mix, offset, rect, rgb, rgba, Align, Painter};
 use crate::photos::{self, Event, Photo};
 use crate::config::Settings;
 use crate::{tr, NAME, TITLE};
@@ -32,13 +33,67 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Who is pointing: 0 = the PC mouse, 1 = left hand, 2 = right hand.
 const POINTERS: usize = 3;
 const PER_PAGE: usize = 5;
-const TOAST_TIMER: usize = 1;
 const TOAST: Duration = Duration::from_millis(1800);
 /// Bitmaps kept in memory (on the GPU): large views and thumbnails.
 const KEEP_LARGE: usize = 6;
 const KEEP_THUMBS: usize = 60;
 /// A photo this new when it shows up counts as just taken.
 const FRESH_MS: u64 = 60_000;
+
+// ---- motion (ms), all ease-out
+/// About one VR frame: how often to draw while something moves.
+const FRAME: Duration = Duration::from_micros(11_111);
+/// Only a hover glow easing: half that rate is plenty for a soft fade.
+const HOVER_FRAME: Duration = Duration::from_micros(22_222);
+const VIEW_MS: f32 = 260.0; // large view: slide + crossfade
+const FLASH_MS: f32 = 700.0; // a new photo: shutter flash
+const STRIP_MS: f32 = 320.0; // page flip
+const SHIFT_MS: f32 = 420.0; // a new photo pushes the thumbnails along
+const FADE_MS: f32 = 220.0; // a decoded picture appears
+const DEVELOP_MS: f32 = 650.0; // ... a just-taken one, slower
+const HOVER_TAU: f32 = 0.045; // hover easing time constant (s)
+const TOAST_IN: f32 = 150.0;
+const TOAST_OUT: f32 = 350.0;
+
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn ms_since(t0: Instant, now: Instant) -> f32 {
+    now.saturating_duration_since(t0).as_secs_f32() * 1000.0 / slowmo()
+}
+
+/// Debug builds: UFOGALLERY_SLOWMO=10 plays every animation 10x slower.
+fn slowmo() -> f32 {
+    static K: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        if cfg!(debug_assertions) {
+            std::env::var("UFOGALLERY_SLOWMO").ok().and_then(|v| v.parse().ok()).filter(|&k: &f32| k > 0.0).unwrap_or(1.0)
+        } else {
+            1.0
+        }
+    })
+}
+
+struct ViewAnim {
+    from: Option<PathBuf>,
+    t0: Instant,
+    /// -1: the new photo is newer (comes from the left), 1: older.
+    dir: f32,
+    flash: bool,
+}
+
+enum StripKind {
+    Slide(f32),
+    Shift,
+}
+
+struct StripAnim {
+    from: Vec<PathBuf>,
+    t0: Instant,
+    kind: StripKind,
+}
 
 // ---- layout, in base units (× scale for pixels)
 const W: f32 = 1200.0;
@@ -53,7 +108,7 @@ const STRIP_H: f32 = 112.0;
 const SIDE_W: f32 = 56.0;
 const THUMB_GAP: f32 = 10.0;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Hit {
     Thumb(usize),
     Prev,
@@ -102,6 +157,7 @@ struct Gfx {
 struct Cached {
     bmp: Option<ID2D1Bitmap>, // None: it couldn't be decoded
     used: u64,
+    born: Instant,
 }
 
 #[derive(Default)]
@@ -126,6 +182,20 @@ struct App {
     dirty: bool,
     gfx: Option<Gfx>,
     hwnd: HWND,
+    // ---- motion
+    anim: bool,
+    drawn: bool,
+    last_page: usize,
+    last_sel: Option<PathBuf>,
+    last_strip: Vec<PathBuf>,
+    view_anim: Option<ViewAnim>,
+    strip_anim: Option<StripAnim>,
+    hover_amt: HashMap<Hit, f32>,
+    last_frame: Option<Instant>,
+    /// Something on screen is still moving: draw again next frame.
+    moving: bool,
+    /// Only the hover glow is still easing (cheaper frame rate).
+    hovering: bool,
 }
 
 thread_local! {
@@ -268,6 +338,12 @@ impl App {
         if let Some(p) = self.selected() {
             visible.insert(p.path.clone());
         }
+        if let Some(a) = &self.view_anim {
+            visible.extend(a.from.iter().cloned());
+        }
+        if let Some(a) = &self.strip_anim {
+            visible.extend(a.from.iter().cloned());
+        }
         for (size, keep) in [(Size::Large, KEEP_LARGE), (Size::Thumb, KEEP_THUMBS)] {
             let mut v: Vec<(u64, PathBuf)> =
                 self.cache.iter().filter(|(k, _)| k.1 == size && !visible.contains(&k.0)).map(|(k, c)| (c.used, k.0.clone())).collect();
@@ -338,12 +414,12 @@ impl App {
                 let bmp = g.painter.bitmap(img.w, img.h, &img.px);
                 self.tick += 1;
                 if bmp.is_some() {
-                    self.cache.insert((path, size), Cached { bmp, used: self.tick });
+                    self.cache.insert((path, size), Cached { bmp, used: self.tick, born: Instant::now() });
                 }
             }
             Done::Failed { path, size } => {
                 self.tick += 1;
-                self.cache.insert((path, size), Cached { bmp: None, used: self.tick });
+                self.cache.insert((path, size), Cached { bmp: None, used: self.tick, born: Instant::now() });
             }
             Done::Clip(list) => self.set_clipboard(list),
             Done::ClipFailed => self.show_toast(tr("복사하지 못했어요", "Couldn't copy")),
@@ -381,15 +457,93 @@ impl App {
     fn show_toast(&mut self, s: &'static str) {
         self.toast = Some((s, Instant::now()));
         self.dirty = true;
-        unsafe { SetTimer(Some(self.hwnd), TOAST_TIMER, TOAST.as_millis() as u32 + 20, None) };
     }
 
-    fn bmp(&mut self, path: &Path, size: Size) -> Option<Option<ID2D1Bitmap>> {
+    /// A cached picture (None inside: it couldn't be decoded) and how far it
+    /// has faded in since it was decoded, 0..1.
+    fn layer(&mut self, path: &Path, size: Size, now: Instant) -> Option<(Option<ID2D1Bitmap>, f32)> {
         self.tick += 1;
         let t = self.tick;
+        let develop = size == Size::Large && self.fresh.contains_key(path);
+        let anim = self.anim;
         let c = self.cache.get_mut(&(path.to_path_buf(), size))?;
         c.used = t;
-        Some(c.bmp.clone())
+        let a = if anim { ms_since(c.born, now) / if develop { DEVELOP_MS } else { FADE_MS } } else { 1.0 };
+        if a < 1.0 {
+            self.moving = true;
+        }
+        Some((c.bmp.clone(), ease(a)))
+    }
+
+    fn page_paths(&self) -> Vec<PathBuf> {
+        self.photos.iter().skip(self.page * PER_PAGE).take(PER_PAGE).map(|p| p.path.clone()).collect()
+    }
+
+    /// Compare with the last frame and start the matching animation.
+    fn track(&mut self, now: Instant) {
+        let sel = self.selected().map(|p| p.path.clone());
+        let strip = self.page_paths();
+        if self.drawn && self.anim {
+            if sel != self.last_sel {
+                let fresh = sel.as_ref().is_some_and(|p| self.fresh.get(p).is_some_and(|t| t.elapsed() < Duration::from_secs(2)));
+                let pos = |p: &Option<PathBuf>| p.as_ref().and_then(|p| self.photos.iter().position(|o| &o.path == p));
+                let dir = match (pos(&self.last_sel), pos(&sel)) {
+                    (Some(o), Some(n)) if n < o => -1.0,
+                    (Some(_), Some(_)) => 1.0,
+                    _ => 0.0,
+                };
+                self.view_anim = Some(ViewAnim { from: self.last_sel.clone(), t0: now, dir, flash: fresh });
+            }
+            if self.page != self.last_page {
+                let dir = if self.page > self.last_page { 1.0 } else { -1.0 };
+                self.strip_anim = Some(StripAnim { from: self.last_strip.clone(), t0: now, kind: StripKind::Slide(dir) });
+            } else if strip != self.last_strip && strip.len() > 1 && self.last_strip.first() == strip.get(1) && self.is_fresh(&strip[0]) {
+                self.strip_anim = Some(StripAnim { from: self.last_strip.clone(), t0: now, kind: StripKind::Shift });
+            }
+        }
+        self.last_sel = sel;
+        self.last_strip = strip;
+        self.last_page = self.page;
+        self.drawn = true;
+    }
+
+    /// Hover glow eases toward what each pointer is over.
+    fn ease_hover(&mut self, now: Instant) {
+        let dt = self.last_frame.map(|t| now.saturating_duration_since(t).as_secs_f32()).unwrap_or(1.0).min(0.05);
+        let k = if self.anim { 1.0 - (-dt / HOVER_TAU).exp() } else { 1.0 };
+        let targets: HashSet<Hit> = self.hover.iter().flatten().copied().collect();
+        for h in &targets {
+            self.hover_amt.entry(*h).or_insert(0.0);
+        }
+        let mut moving = false;
+        self.hover_amt.retain(|h, v| {
+            let target = if targets.contains(h) { 1.0 } else { 0.0 };
+            *v += (target - *v) * k;
+            if (target - *v).abs() < 0.02 {
+                *v = target;
+            } else {
+                moving = true;
+            }
+            *v > 0.0 || target > 0.0
+        });
+        self.hovering = moving;
+    }
+
+    fn amt(&self, h: Hit) -> f32 {
+        self.hover_amt.get(&h).copied().unwrap_or(0.0)
+    }
+
+    /// How long the UI thread may sleep: None = until the next message.
+    fn next_wake(&self, now: Instant) -> Option<Duration> {
+        if self.moving || self.hovering {
+            let frame = if self.moving { FRAME } else { HOVER_FRAME };
+            let due = self.last_frame.map(|t| t + frame).unwrap_or(now);
+            return Some(due.saturating_duration_since(now));
+        }
+        let (_, t0) = self.toast?;
+        // The toast still has to fade out (or vanish).
+        let out = if self.anim { t0 + TOAST - Duration::from_millis(TOAST_OUT as u64) } else { t0 + TOAST };
+        Some(out.saturating_duration_since(now))
     }
 }
 
@@ -494,40 +648,77 @@ fn when(p: &Photo) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", l.wYear, l.wMonth, l.wDay, l.wHour, l.wMinute, l.wSecond)
 }
 
-fn button(p: &Painter, r: D2D_RECT_F, g: char, hover: bool, down: bool, enabled: bool, big: bool) {
+fn button(p: &Painter, r: D2D_RECT_F, g: char, amt: f32, down: bool, enabled: bool, big: bool) {
     let surf = if !enabled {
-        gfx::BG
+        rgb(gfx::BG)
     } else if down {
-        gfx::SURFACE_3
-    } else if hover {
-        gfx::SURFACE_2
+        rgb(gfx::SURFACE_3)
     } else {
-        gfx::SURFACE_1
+        mix(gfx::SURFACE_1, gfx::SURFACE_2, amt, 1.0)
     };
-    p.fill(r, 12.0, rgb(surf));
-    p.hairline(r, 12.0);
-    let c = if !enabled {
-        gfx::TEXT_3
-    } else if hover {
-        gfx::TEXT
+    p.fill(r, 12.0, surf);
+    p.hairline(r, 12.0, 1.0);
+    let c = if enabled { mix(gfx::TEXT_2, gfx::TEXT, amt, 1.0) } else { rgb(gfx::TEXT_3) };
+    p.glyph(g, if big { &p.f.icon_lg } else { &p.f.icon }, r, c);
+    if enabled {
+        p.ring(r, 12.0, gfx::TEXT, amt);
+    }
+}
+
+/// One photo in the large view: the decoded picture, fading in over the
+/// thumbnail (stretched) while it isn't ready.
+fn draw_view(st: &mut App, p: &Painter, path: &Path, r: D2D_RECT_F, alpha: f32, now: Instant) {
+    let thumb = st.layer(path, Size::Thumb, now);
+    match st.layer(path, Size::Large, now) {
+        Some((Some(b), a)) => {
+            if a < 1.0 {
+                if let Some((Some(t), ta)) = &thumb {
+                    p.photo(t, r, RADIUS, false, alpha * ta);
+                }
+            }
+            p.photo(&b, r, RADIUS, false, alpha * a);
+        }
+        Some((None, _)) => p.glyph('\u{E783}', &p.f.icon_lg, r, rgba(gfx::TEXT_3, alpha)), // Error
+        None => match thumb {
+            Some((Some(t), ta)) => p.photo(&t, r, RADIUS, false, alpha * ta),
+            _ => p.glyph('\u{E91B}', &p.f.icon_lg, r, rgba(gfx::TEXT_3, alpha)), // Photo
+        },
+    }
+}
+
+/// One thumbnail; `lift` is the hover glow (0..1).
+#[allow(clippy::too_many_arguments)]
+fn draw_thumb(st: &mut App, p: &Painter, path: &Path, r: D2D_RECT_F, alpha: f32, lift: f32, selected: bool, down: bool, now: Instant) {
+    let r = grow(r, 1.0 + 0.035 * lift);
+    p.fill(r, 10.0, rgba(gfx::SURFACE_1, alpha));
+    match st.layer(path, Size::Thumb, now) {
+        Some((Some(b), a)) => p.photo(&b, r, 10.0, true, alpha * a),
+        Some((None, _)) => p.glyph('\u{E783}', &p.f.icon, r, rgba(gfx::TEXT_3, alpha)),
+        None => {}
+    }
+    p.hairline(r, 10.0, alpha);
+    if selected {
+        p.ring(r, 10.0, gfx::TEXT, alpha);
     } else {
-        gfx::TEXT_2
-    };
-    p.glyph(g, if big { &p.f.icon_lg } else { &p.f.icon }, r, rgb(c));
-    if hover && enabled {
-        p.ring(r, 12.0, gfx::TEXT);
+        p.ring(r, 10.0, gfx::TEXT_2, lift * alpha);
+    }
+    if down {
+        p.fill(r, 10.0, rgba(0x000000, 0.25 * alpha));
     }
 }
 
 unsafe fn render(st: &mut App, g: &Gfx) -> bool {
+    let now = Instant::now();
+    st.moving = false;
+    st.track(now);
+    st.ease_hover(now);
     unsafe {
         g.ctx.BeginDraw();
         g.ctx.SetTransform(&gfx::scale_matrix(st.scale, 0.0, 0.0));
         g.ctx.Clear(Some(&rgb(gfx::BG)));
     }
     let p = &g.painter;
-    let (hover, pressed) = (st.hover, st.pressed);
-    let hov = |h: Hit| hover.contains(&Some(h));
+    let pressed = st.pressed;
     let down = |h: Hit| pressed.contains(&Some(h));
     let have = st.selected().is_some();
 
@@ -555,73 +746,136 @@ unsafe fn render(st: &mut App, g: &Gfx) -> bool {
     let tl = PAD + 4.0;
     let title_w = if have { 190.0 } else { 260.0 };
     p.text(&title, &p.f.title, rect(tl, PAD, title_w, HEAD_H), rgb(gfx::TEXT), Align::Left);
-    let ml = tl + title_w + GAP;
-    let toast = st.toast.filter(|t| t.1.elapsed() < TOAST).map(|t| t.0);
-    let (mtext, mcol) = match toast {
-        Some(t) => (t.to_string(), gfx::TEXT),
-        None => (meta, gfx::TEXT_2),
-    };
-    p.text(&mtext, &p.f.callout, rect(ml, PAD, page_r.left - ml - GAP, HEAD_H), rgb(mcol), Align::Left);
+    let meta_r = rect(tl + title_w + GAP, PAD, page_r.left - tl - title_w - 2.0 * GAP, HEAD_H);
+    // The toast fades in over the size, then back out.
+    let mut ta = 0.0;
+    if let Some((msg, t0)) = st.toast {
+        let ms = ms_since(t0, now);
+        let total = TOAST.as_secs_f32() * 1000.0;
+        if ms >= total {
+            st.toast = None;
+        } else {
+            ta = if st.anim { (ms / TOAST_IN).min((total - ms) / TOAST_OUT).clamp(0.0, 1.0) } else { 1.0 };
+            if ta < 1.0 && st.anim {
+                st.moving = true;
+            }
+            p.text(msg, &p.f.callout, offset(meta_r, 0.0, 6.0 * (1.0 - ta)), rgba(gfx::TEXT, ta), Align::Left);
+        }
+    }
+    p.text(&meta, &p.f.callout, meta_r, rgba(gfx::TEXT_2, 1.0 - ta), Align::Left);
     for (h, r) in &buttons {
         let g = match h {
             Hit::Reveal => '\u{E838}', // FolderOpen
             Hit::Copy => '\u{E8C8}',   // Copy
             _ => '\u{E892}',           // Previous (to the newest)
         };
-        button(p, *r, g, hov(*h), down(*h), have, false);
+        button(p, *r, g, st.amt(*h), down(*h), have, false);
     }
 
     // ---- the large view
     p.fill(VIEW, RADIUS, rgb(gfx::SURFACE_1));
-    if let Some(path) = st.selected().map(|ph| ph.path.clone()) {
-        match st.bmp(&path, Size::Large) {
-            Some(Some(b)) => p.photo(&b, VIEW, RADIUS, false),
-            Some(None) => p.glyph('\u{E783}', &p.f.icon_lg, VIEW, rgb(gfx::TEXT_3)), // Error
-            // Not decoded yet: the thumbnail, stretched, if we have it.
-            None => match st.bmp(&path, Size::Thumb) {
-                Some(Some(b)) => p.photo(&b, VIEW, RADIUS, false),
-                _ => p.glyph('\u{E91B}', &p.f.icon_lg, VIEW, rgb(gfx::TEXT_3)), // Photo
-            },
+    p.clip(VIEW);
+    let sel = st.selected().map(|ph| ph.path.clone());
+    let va = st.view_anim.take().filter(|a| ms_since(a.t0, now) < if a.flash { FLASH_MS } else { VIEW_MS });
+    match (&sel, &va) {
+        (Some(path), Some(a)) if a.flash => {
+            // Shutter: a white flash that fades as the photo settles in.
+            let t = ms_since(a.t0, now) / FLASH_MS;
+            let e = ease(t);
+            draw_view(st, p, path, grow(VIEW, 1.0 + 0.025 * (1.0 - e)), 1.0, now);
+            p.fill(VIEW, RADIUS, rgba(0xffffff, 0.85 * (1.0 - t).powi(2)));
         }
-    } else {
-        p.glyph('\u{E722}', &p.f.icon_lg, VIEW, rgb(gfx::TEXT_3)); // Camera
+        (Some(path), Some(a)) => {
+            let e = ease(ms_since(a.t0, now) / VIEW_MS);
+            let d = 48.0 * a.dir;
+            if let Some(old) = &a.from {
+                draw_view(st, p, old, offset(VIEW, -d * e, 0.0), 1.0 - e, now);
+            }
+            draw_view(st, p, path, offset(VIEW, d * (1.0 - e), 0.0), e, now);
+        }
+        (Some(path), None) => draw_view(st, p, path, VIEW, 1.0, now),
+        (None, _) => p.glyph('\u{E722}', &p.f.icon_lg, VIEW, rgb(gfx::TEXT_3)), // Camera
     }
-    p.hairline(VIEW, RADIUS);
+    if va.is_some() {
+        st.moving = true;
+    }
+    st.view_anim = va;
+    p.unclip();
+    p.hairline(VIEW, RADIUS, 1.0);
 
     // ---- the strip
     let pages = st.pages();
-    button(p, prev_rect(), '\u{E76B}', hov(Hit::Prev), down(Hit::Prev), st.page > 0, true);
-    button(p, next_rect(), '\u{E76C}', hov(Hit::Next), down(Hit::Next), st.page + 1 < pages, true);
-    let sel = st.sel_index();
+    button(p, prev_rect(), '\u{E76B}', st.amt(Hit::Prev), down(Hit::Prev), st.page > 0, true);
+    button(p, next_rect(), '\u{E76C}', st.amt(Hit::Next), down(Hit::Next), st.page + 1 < pages, true);
+    let (first, last) = (thumb_rect(0), thumb_rect(PER_PAGE - 1));
+    p.clip(rect(first.left - 8.0, STRIP_TOP - 8.0, last.right - first.left + 16.0, STRIP_H + 16.0));
+    let cur = st.page_paths();
+    let sel_path = st.selected().map(|ph| ph.path.clone());
+    let sa = st.strip_anim.take().filter(|a| {
+        ms_since(a.t0, now)
+            < match a.kind {
+                StripKind::Slide(_) => STRIP_MS,
+                StripKind::Shift => SHIFT_MS,
+            }
+    });
+    let step = thumb_rect(1).left - first.left;
+    let span = last.right - first.left + THUMB_GAP + 16.0;
     for i in 0..PER_PAGE {
-        let idx = st.page * PER_PAGE + i;
-        let r = thumb_rect(i);
-        let Some(path) = st.photos.get(idx).map(|ph| ph.path.clone()) else {
-            p.fill(r, 10.0, rgba(0xffffff, 0.02));
+        let base = thumb_rect(i);
+        // Where slot i is this frame, and how visible.
+        let (r, alpha) = match &sa {
+            Some(a) => match a.kind {
+                StripKind::Slide(dir) => (offset(base, dir * span * (1.0 - ease(ms_since(a.t0, now) / STRIP_MS)), 0.0), 1.0),
+                StripKind::Shift => {
+                    let e = ease(ms_since(a.t0, now) / SHIFT_MS);
+                    if i == 0 {
+                        (grow(base, 0.8 + 0.2 * e), e)
+                    } else {
+                        (offset(base, -step * (1.0 - e), 0.0), 1.0)
+                    }
+                }
+            },
+            None => (base, 1.0),
+        };
+        let Some(path) = cur.get(i).cloned() else {
+            if sa.is_none() {
+                p.fill(r, 10.0, rgba(0xffffff, 0.02));
+            }
             continue;
         };
-        p.fill(r, 10.0, rgb(gfx::SURFACE_1));
-        match st.bmp(&path, Size::Thumb) {
-            Some(Some(b)) => p.photo(&b, r, 10.0, true),
-            Some(None) => p.glyph('\u{E783}', &p.f.icon, r, rgb(gfx::TEXT_3)),
-            None => {}
-        }
-        p.hairline(r, 10.0);
         let h = Hit::Thumb(i);
-        if sel == Some(idx) {
-            p.ring(r, 10.0, gfx::TEXT);
-        } else if hov(h) {
-            p.ring(r, 10.0, gfx::TEXT_2);
-        }
-        if down(h) {
-            p.fill(r, 10.0, rgba(0x000000, 0.25));
-        }
+        let lift = if sa.is_some() { 0.0 } else { st.amt(h) };
+        let selected = sel_path.as_ref() == Some(&path);
+        draw_thumb(st, p, &path, r, alpha, lift, selected, down(h) && sa.is_none(), now);
     }
+    // What's leaving: the old page slides out, or the last thumbnail is pushed off.
+    if let Some(a) = &sa {
+        match a.kind {
+            StripKind::Slide(dir) => {
+                let e = ease(ms_since(a.t0, now) / STRIP_MS);
+                for (i, path) in a.from.iter().enumerate() {
+                    let r = offset(thumb_rect(i), -dir * span * e, 0.0);
+                    draw_thumb(st, p, path, r, 1.0, 0.0, sel_path.as_ref() == Some(path), false, now);
+                }
+            }
+            StripKind::Shift => {
+                let e = ease(ms_since(a.t0, now) / SHIFT_MS);
+                if let Some(path) = a.from.get(PER_PAGE - 1).filter(|p| !cur.contains(p)) {
+                    let r = offset(last, step * e, 0.0);
+                    draw_thumb(st, p, path, r, 1.0 - e, 0.0, false, false, now);
+                }
+            }
+        }
+        st.moving = true;
+    }
+    st.strip_anim = sa;
+    p.unclip();
 
     unsafe {
         if g.ctx.EndDraw(None, None).is_err() {
             return false;
         }
+        st.last_frame = Some(now);
         // Don't wait for vblank: the message thread must stay free for input.
         g.swap.Present(0, DXGI_PRESENT(0)).is_ok()
     }
@@ -762,14 +1016,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             on_wheel(0, ((wp.0 >> 16) & 0xffff) as i16 as i32);
             LRESULT(0)
         }
-        WM_TIMER => {
-            let _ = unsafe { KillTimer(Some(hwnd), wp.0) };
-            ST.with_borrow_mut(|st| {
-                st.toast = None;
-                st.dirty = true;
-            });
-            LRESULT(0)
-        }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
@@ -841,14 +1087,37 @@ pub fn run(s: Settings, onscreen: bool) {
             st.hwnd = hwnd;
             st.scale = s.scale;
             st.folder = s.folder.clone();
+            st.anim = s.animations;
         });
         decode::start(hwnd);
         photos::start(s.folder, s.ignore, hwnd);
         draw_now(); // first frame: no WM_PAINT ever comes off-screen
 
+        // Paces frames while something moves; idle, nothing wakes us but messages.
+        use windows::Win32::System::Threading::{CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS};
+        let timer = CreateWaitableTimerExW(None, windows::core::PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).ok();
         let mut msg = MSG::default();
         'run: loop {
-            let _ = MsgWaitForMultipleObjects(None, false, INFINITE, QS_ALLINPUT);
+            let wait = ST.with_borrow(|st| st.next_wake(Instant::now()));
+            let fired = match (wait, timer) {
+                (None, _) => {
+                    let _ = MsgWaitForMultipleObjects(None, false, INFINITE, QS_ALLINPUT);
+                    false
+                }
+                (Some(d), _) if d.is_zero() => true,
+                (Some(d), Some(t)) => {
+                    let due = -((d.as_nanos() / 100).max(1) as i64);
+                    let _ = SetWaitableTimer(t, &due, 0, None, None, false);
+                    MsgWaitForMultipleObjects(Some(&[t]), false, INFINITE, QS_ALLINPUT) == windows::Win32::Foundation::WAIT_OBJECT_0
+                }
+                (Some(d), None) => {
+                    let ms = d.as_millis().max(1) as u32;
+                    MsgWaitForMultipleObjects(None, false, ms, QS_ALLINPUT) == windows::Win32::Foundation::WAIT_TIMEOUT
+                }
+            };
+            if fired {
+                ST.with_borrow_mut(|st| st.dirty = true);
+            }
             // Handle everything queued, then draw at most once.
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
