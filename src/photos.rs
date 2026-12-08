@@ -110,29 +110,64 @@ fn json_string(text: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Subfolders to leave out (`ignore` in the settings).
+pub struct Filter {
+    root: PathBuf,
+    /// Each rule as lowercase path parts: one part = that folder name anywhere,
+    /// more = that path from the photo folder.
+    rules: Vec<Vec<String>>,
+}
+
+fn parts(p: &Path) -> Vec<String> {
+    p.components().filter_map(|c| c.as_os_str().to_str()).map(|s| s.to_lowercase()).collect()
+}
+
+impl Filter {
+    pub fn new(root: &Path, ignore: &[String]) -> Filter {
+        let rules = ignore
+            .iter()
+            .map(|r| parts(Path::new(r.trim().trim_matches(['\\', '/']))))
+            .filter(|r| !r.is_empty())
+            .collect();
+        Filter { root: root.to_path_buf(), rules }
+    }
+
+    /// Whether `path` (a folder, or a file in one) is in an ignored folder.
+    pub fn skips(&self, path: &Path) -> bool {
+        let Ok(rel) = path.strip_prefix(&self.root) else { return false };
+        let rel = parts(rel);
+        self.rules.iter().any(|r| if r.len() == 1 { rel.contains(&r[0]) } else { rel.starts_with(r) })
+    }
+}
+
 /// Every photo under `dir`, newest first.
-pub fn scan(dir: &Path) -> Vec<Photo> {
+pub fn scan(dir: &Path, f: &Filter) -> Vec<Photo> {
     let mut v = Vec::new();
-    scan_into(dir, &mut v);
+    if !f.skips(dir) {
+        scan_into(dir, f, &mut v);
+    }
     v.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| b.path.cmp(&a.path)));
     v
 }
 
-fn scan_into(dir: &Path, v: &mut Vec<Photo>) {
+fn scan_into(dir: &Path, f: &Filter, v: &mut Vec<Photo>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let Ok(m) = e.metadata() else { continue };
         let p = e.path();
         if m.is_dir() {
-            scan_into(&p, v);
+            if !f.skips(&p) {
+                scan_into(&p, f, v);
+            }
         } else if is_photo(&p) {
             v.push(Photo { time: mtime(&m), path: p });
         }
     }
 }
 
-pub fn start(root: PathBuf, hwnd: HWND) {
+pub fn start(root: PathBuf, ignore: Vec<String>, hwnd: HWND) {
     let hwnd = hwnd.0 as isize;
+    let filter = Filter::new(&root, &ignore);
     std::thread::spawn(move || {
         unsafe {
             use windows::Win32::System::Threading::*;
@@ -140,7 +175,7 @@ pub fn start(root: PathBuf, hwnd: HWND) {
         }
         loop {
             if root.is_dir() {
-                watch(&root, hwnd);
+                watch(&root, &filter, hwnd);
             } else {
                 send(hwnd, Event::Missing);
                 wait_for(&root);
@@ -176,7 +211,7 @@ fn wait_for(root: &Path) {
 }
 
 /// Scan, then report changes until the folder goes away.
-fn watch(root: &Path, hwnd: isize) {
+fn watch(root: &Path, f: &Filter, hwnd: isize) {
     unsafe {
         let Ok(dir) = CreateFileW(
             &HSTRING::from(root.as_os_str()),
@@ -205,7 +240,7 @@ fn watch(root: &Path, hwnd: isize) {
             }
             // Listening already, so nothing taken during the scan is missed.
             if first {
-                send(hwnd, Event::All(scan(root)));
+                send(hwnd, Event::All(scan(root, f)));
                 first = false;
             }
             let mut got = 0u32;
@@ -214,7 +249,7 @@ fn watch(root: &Path, hwnd: isize) {
             }
             if got == 0 {
                 // Too many changes for the buffer: start over.
-                send(hwnd, Event::All(scan(root)));
+                send(hwnd, Event::All(scan(root, f)));
                 continue;
             }
             let bytes = std::slice::from_raw_parts(buf.as_ptr() as *const u8, got as usize);
@@ -225,7 +260,9 @@ fn watch(root: &Path, hwnd: isize) {
                 let len = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap()) as usize;
                 let name: Vec<u16> = bytes[off + 12..off + 12 + len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                 let path = root.join(String::from_utf16_lossy(&name));
-                changed(hwnd, action, path);
+                if !f.skips(&path) {
+                    changed(hwnd, f, action, path);
+                }
                 if next == 0 {
                     break;
                 }
@@ -237,12 +274,12 @@ fn watch(root: &Path, hwnd: isize) {
     }
 }
 
-fn changed(hwnd: isize, action: u32, path: PathBuf) {
+fn changed(hwnd: isize, f: &Filter, action: u32, path: PathBuf) {
     match FILE_ACTION(action) {
         FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME => match std::fs::metadata(&path) {
             Ok(m) if m.is_dir() => {
                 // A folder moved in: its photos, oldest first so the newest ends on top.
-                for p in scan(&path).into_iter().rev() {
+                for p in scan(&path, f).into_iter().rev() {
                     send(hwnd, Event::Added(p));
                 }
             }
@@ -253,5 +290,27 @@ fn changed(hwnd: isize, action: u32, path: PathBuf) {
         },
         FILE_ACTION_REMOVED | FILE_ACTION_RENAMED_OLD_NAME => send(hwnd, Event::Removed(path)),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignore_rules() {
+        let root = Path::new(r"C:\Pics\VRChat");
+        let f = Filter::new(root, &["Framed".into(), "2024-01\\".into(), "/a/b".into()]);
+        assert!(f.skips(Path::new(r"C:\Pics\VRChat\Framed")));
+        assert!(f.skips(Path::new(r"C:\Pics\VRChat\framed\x.png")));
+        assert!(f.skips(Path::new(r"C:\Pics\VRChat\2026-12\Framed\x.png")));
+        assert!(f.skips(Path::new(r"C:\Pics\VRChat\2024-01\VRChat_1.png")));
+        assert!(!f.skips(Path::new(r"C:\Pics\VRChat\2026-12\2024-01x.png")));
+        assert!(f.skips(Path::new(r"C:\Pics\VRChat\a\b\c.png")));
+        assert!(!f.skips(Path::new(r"C:\Pics\VRChat\b\a\c.png")));
+        assert!(!f.skips(Path::new(r"C:\Pics\VRChat\2026-12\VRChat_1.png")));
+        // The root itself is never skipped, even if its name matches.
+        let f = Filter::new(Path::new(r"C:\Framed"), &["Framed".into()]);
+        assert!(!f.skips(Path::new(r"C:\Framed\x.png")));
     }
 }

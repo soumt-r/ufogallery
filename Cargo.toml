@@ -1,6 +1,6 @@
 [package]
 name = "ufogallery"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Shows VRChat photos the moment they are taken, as a UFOverlay add-on"
 license = "MIT"

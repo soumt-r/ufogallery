@@ -23,22 +23,28 @@
 
 ## 설정
 
-처음 실행하면 exe 옆에 `UfoGallery.ini`가 생겨요.
+처음 실행하면 exe 옆에 `UfoGallery.toml`이 생겨요.
 
-```ini
-; 비워 두면 VRChat에 설정된 폴더, 없으면 사진\VRChat
-folder =
-; 패널 크기 (1 = 1200 x 869 px)
-scale = 1
+```toml
+# 비워 두면 VRChat에 설정된 폴더, 없으면 사진\VRChat
+folder = ''
+
+# 건너뛸 하위 폴더: 폴더 이름(어디에 있든 건너뜀)이나
+# 사진 폴더 안의 경로('2024-01' 같은)
+ignore = ['Framed']
+
+# 패널 크기 (1 = 1200 x 869 px)
+scale = 1.0
 ```
 
 `folder`를 비워 두면 VRChat에서 바꾼 사진 폴더(VRChat `config.json`의 `picture_output_folder`)를 쓰고,
-바꾼 적이 없으면 `사진\VRChat`을 씁니다. 하위 폴더(`2026-12\...`)도 함께 봐요.
+바꾼 적이 없으면 `사진\VRChat`을 씁니다. 하위 폴더(`2026-12\...`)도 함께 보는데, `ignore`에 적은 폴더는 빼요.
+Windows 경로는 작은따옴표로 쓰세요(`folder = 'D:\Photos\VRChat'`).
 `%USERPROFILE%` 같은 환경 변수도 쓸 수 있어요. 설정을 바꾼 뒤에는 애드온을 다시 시작하세요.
 
 ## 가볍게
 
-- exe 하나, 약 290 KB. Windows에 들어 있는 Direct2D와 WIC만 쓰고 다른 의존성은 없어요.
+- exe 하나, 약 300 KB. Windows에 들어 있는 Direct2D와 WIC만 쓰고 다른 의존성은 없어요.
 - **네트워크 코드가 전혀 없어요.**
 - **폴링하지 않아요.** 파일이 생길 때까지 스레드 하나가 `ReadDirectoryChangesW`에서 잠들어 있고, 화면은 바뀐 게 있을 때만 다시 그려요.
 - **디코딩**은 백그라운드 우선순위(CPU·디스크·메모리 모두 가장 낮음) 스레드 하나에서만 해요. 화면에 보이는 사진과 다음 페이지만, 보이는 크기로 줄여서 디코딩합니다.

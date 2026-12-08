@@ -23,18 +23,25 @@ A <a href="https://github.com/soumt-r/UFOverlay">UFOverlay</a> add-on.</p>
 
 ## Settings
 
-`UfoGallery.ini` is created next to the exe on first start:
+`UfoGallery.toml` is created next to the exe on first start:
 
-```ini
-; Empty: the folder set in VRChat, else Pictures\VRChat
-folder =
-; Panel size (1 = 1200 x 869 px)
-scale = 1
+```toml
+# Empty: the folder set in VRChat, else Pictures\VRChat
+folder = ''
+
+# Subfolders to skip: a folder name (skipped wherever it is)
+# or a path inside the photo folder, like '2024-01'
+ignore = ['Framed']
+
+# Panel size (1 = 1200 x 869 px)
+scale = 1.0
 ```
 
 When `folder` is empty, it uses the folder set in VRChat (`picture_output_folder` in VRChat's
 `config.json`), or `Pictures\VRChat` if none is set. Subfolders (`2026-12\...`) are
-included. `%USERPROFILE%` style variables work. Restart the add-on after a change.
+included, except the ones in `ignore`. Use single quotes for Windows paths
+(`folder = 'D:\Photos\VRChat'`). `%USERPROFILE%` style variables work. Restart the
+add-on after a change.
 
 Other command-line options:
 
@@ -44,7 +51,7 @@ Other command-line options:
 
 ## Keeping it light
 
-- One small exe (about 290 KB). It uses Direct2D and WIC from Windows and has no other dependencies.
+- One small exe (about 300 KB). It uses Direct2D and WIC from Windows and has no other dependencies.
 - **No network code.**
 - **No polling.** One thread sleeps in `ReadDirectoryChangesW` until a file appears. The UI
   thread sleeps until a message arrives, and it redraws only when something changes.

@@ -25,7 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::decode::{self, Done, Job, Size};
 use crate::gfx::{self, inside, rect, rgb, rgba, Align, Painter};
 use crate::photos::{self, Event, Photo};
-use crate::{tr, Settings, NAME, TITLE};
+use crate::config::Settings;
+use crate::{tr, NAME, TITLE};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Who is pointing: 0 = the PC mouse, 1 = left hand, 2 = right hand.
@@ -842,7 +843,7 @@ pub fn run(s: Settings, onscreen: bool) {
             st.folder = s.folder.clone();
         });
         decode::start(hwnd);
-        photos::start(s.folder, hwnd);
+        photos::start(s.folder, s.ignore, hwnd);
         draw_now(); // first frame: no WM_PAINT ever comes off-screen
 
         let mut msg = MSG::default();
